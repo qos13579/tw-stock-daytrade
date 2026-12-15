@@ -1,0 +1,6 @@
+streamlit
+fugle-marketdata
+pandas
+numpy
+requests
+urllib3
