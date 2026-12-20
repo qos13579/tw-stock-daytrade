@@ -1,11 +1,15 @@
 import time
+import io
+import wave
+import struct
+import math
+import base64
 import datetime
 import pytz
 import requests
 import urllib3
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
 from fugle_marketdata import RestClient
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -14,36 +18,37 @@ TW_TZ = pytz.timezone('Asia/Taipei')
 st.set_page_config(page_title="台股全市場當沖掃描與KD監控", layout="wide")
 st.title("🚀 台股全市場自動海選 + 當沖大單與 KD 轉折看板")
 
-def play_alert_sound():
-    sound_js = """
-    <script>
-    try {
-        const ctx = new (window.AudioContext || window.webkitAudioContext)();
-        const osc1 = ctx.createOscillator();
-        const gain1 = ctx.createGain();
-        osc1.type = 'sine';
-        osc1.frequency.setValueAtTime(880, ctx.currentTime);
-        gain1.gain.setValueAtTime(0.3, ctx.currentTime);
-        gain1.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.3);
-        osc1.connect(gain1);
-        gain1.connect(ctx.destination);
-        osc1.start();
-        osc1.stop(ctx.currentTime + 0.3);
+# 用 Python 直接生成清脆「叮咚」WAV 音訊並透過 HTML5 播放 (支援電腦與手機)
+@st.cache_data
+def generate_ding_dong_wav():
+    sample_rate = 44100
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        # 第一音：叮 (880Hz, 0.25秒)
+        for i in range(int(sample_rate * 0.25)):
+            t = i / sample_rate
+            env = math.exp(-t * 8)
+            val = int(32767 * 0.6 * env * math.sin(2 * math.pi * 880 * t))
+            wf.writeframes(struct.pack('<h', val))
+        # 第二音：咚 (1174.66Hz, 0.45秒)
+        for i in range(int(sample_rate * 0.45)):
+            t = i / sample_rate
+            env = math.exp(-t * 6)
+            val = int(32767 * 0.6 * env * math.sin(2 * math.pi * 1174.66 * t))
+            wf.writeframes(struct.pack('<h', val))
+    return base64.b64encode(buf.getvalue()).decode()
 
-        const osc2 = ctx.createOscillator();
-        const gain2 = ctx.createGain();
-        osc2.type = 'sine';
-        osc2.frequency.setValueAtTime(1174.66, ctx.currentTime + 0.15);
-        gain2.gain.setValueAtTime(0.3, ctx.currentTime + 0.15);
-        gain2.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.5);
-        osc2.connect(gain2);
-        gain2.connect(ctx.destination);
-        osc2.start(ctx.currentTime + 0.15);
-        osc2.stop(ctx.currentTime + 0.5);
-    } catch (e) { console.log(e); }
-    </script>
+def play_alert_sound():
+    b64_wav = generate_ding_dong_wav()
+    audio_html = f"""
+        <audio autoplay="true">
+            <source src="data:audio/wav;base64,{b64_wav}" type="audio/wav">
+        </audio>
     """
-    components.html(sound_js, height=0, width=0)
+    st.markdown(audio_html, unsafe_allow_html=True)
 
 default_key = ""
 try:
@@ -62,6 +67,7 @@ with st.sidebar:
     enable_sound = st.checkbox("🔔 開啟買入訊號音效提醒", value=True)
     if st.button("🔊 測試提示音效"):
         play_alert_sound()
+        st.toast("已發送「叮咚」提示音！")
         
     st.divider()
     min_change_pct = st.number_input("全市場海選：最低漲幅 (%)", value=2.0, step=0.5)
@@ -76,7 +82,6 @@ with st.sidebar:
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 }
-
 def fetch_yahoo_tw_hot_stocks(min_pct, max_pct, min_vol):
     candidates = []
     urls = [
@@ -108,6 +113,7 @@ def fetch_yahoo_tw_hot_stocks(min_pct, max_pct, min_vol):
         except Exception:
             continue
     return candidates
+
 def scan_full_market(min_pct, max_pct, min_vol, limit=3):
     candidates = []
     source_name = "證交所/櫃買即時快照"
@@ -191,86 +197,90 @@ if not api_key:
     st.stop()
 
 client = RestClient(api_key=api_key)
-placeholder = st.empty()
 
 if "alerts" not in st.session_state:
     st.session_state.alerts = []
+if "last_scan_time" not in st.session_state:
+    st.session_state.last_scan_time = 0
+if "df_top" not in st.session_state:
+    st.session_state.df_top = pd.DataFrame()
+if "data_source" not in st.session_state:
+    st.session_state.data_source = ""
 
-last_scan_time = 0
-df_top = pd.DataFrame()
-data_source = ""
+now_ts = time.time()
+now_tw = datetime.datetime.now(TW_TZ)
+now_str = now_tw.strftime("%H:%M:%S")
 
-while True:
-    now_ts = time.time()
-    now_tw = datetime.datetime.now(TW_TZ)
-    now_str = now_tw.strftime("%H:%M:%S")
+if now_ts - st.session_state.last_scan_time > 30 or st.session_state.df_top.empty:
+    st.session_state.df_top, st.session_state.data_source = scan_full_market(
+        min_change_pct, max_change_pct, min_total_vol, limit=top_n
+    )
+    st.session_state.last_scan_time = now_ts
+
+df_top = st.session_state.df_top
+data_source = st.session_state.data_source
+play_sound_this_round = False
+
+st.subheader(f"📊 全市場自動海選：今日強勢活躍標的 (台灣時間 {now_str} | 來源：{data_source})")
+if df_top.empty:
+    st.info("目前尚無符合條件標的（非盤中時段或條件較嚴格），請稍候或調低左側篩選門檻。")
+else:
+    st.dataframe(df_top, use_container_width=True, hide_index=True)
     
-    if now_ts - last_scan_time > 30 or df_top.empty:
-        df_top, data_source = scan_full_market(min_change_pct, max_change_pct, min_total_vol, limit=top_n)
-        last_scan_time = now_ts
-
-    play_sound_this_round = False
-
-    with placeholder.container():
-        st.subheader(f"📊 全市場自動海選：今日強勢活躍標的 (台灣時間 {now_str} | 來源：{data_source})")
-        if df_top.empty:
-            st.info("目前尚無符合條件標的（非盤中時段或條件較嚴格），請稍候或調低左側篩選門檻。")
-        else:
-            st.dataframe(df_top, use_container_width=True, hide_index=True)
+    st.subheader("🎯 鎖定標的即時單量與 KD 轉折監控")
+    cols = st.columns(len(df_top))
+    
+    for idx, row in df_top.reset_index(drop=True).iterrows():
+        sym = row["代號"]
+        name = row["名稱"]
+        try:
+            quote = client.stock.intraday.quote(symbol=sym)
+            candles = client.stock.intraday.candles(symbol=sym, timeframe=k_timeframe)
             
-            st.subheader("🎯 鎖定標的即時單量與 KD 轉折監控")
-            cols = st.columns(len(df_top))
+            df_c = pd.DataFrame(candles['data'])
+            df_c = calc_kd(df_c)
             
-            for idx, row in df_top.reset_index(drop=True).iterrows():
-                sym = row["代號"]
-                name = row["名稱"]
-                try:
-                    quote = client.stock.intraday.quote(symbol=sym)
-                    candles = client.stock.intraday.candles(symbol=sym, timeframe=k_timeframe)
-                    
-                    df_c = pd.DataFrame(candles['data'])
-                    df_c = calc_kd(df_c)
-                    
-                    last_p = quote.get('lastPrice', 0)
-                    last_sz = quote.get('lastSize', 0)
-                    chg = quote.get('change', 0)
-                    chg_pct = quote.get('changePercent', 0)
-                    
-                    curr_k = df_c['K'].iloc[-1]
-                    curr_d = df_c['D'].iloc[-1]
-                    prev_k = df_c['K'].iloc[-2] if len(df_c) > 1 else curr_k
-                    
-                    is_big_vol = last_sz >= vol_threshold
-                    is_price_up = chg > 0
-                    is_kd_up = (curr_k > curr_d) and (curr_k > prev_k)
-                    
-                    with cols[idx]:
-                        st.markdown(f"### {name} ({sym})")
-                        st.metric("最新成交價", f"{last_p}", f"{chg} ({chg_pct}%)")
-                        st.metric("最新單筆單量", f"{last_sz} 張", delta="🔥 大單!" if is_big_vol else None)
-                        st.write(f"**{k_timeframe}分K 指標**：K = `{curr_k}` / D = `{curr_d}`")
-                        
-                        if is_big_vol and is_price_up and is_kd_up:
-                            alert_msg = f"🔥 [{now_str}] 【{name} ({sym})】符合買進當沖！價 {last_p}、爆單 {last_sz} 張、KD 向上 ({curr_k}>{curr_d})"
-                            st.error("🚨 符合買入當沖條件！")
-                            if not st.session_state.alerts or st.session_state.alerts[0] != alert_msg:
-                                st.session_state.alerts.insert(0, alert_msg)
-                                play_sound_this_round = True
-                        else:
-                            st.success("監控中（等待大單與KD同時成立）")
-                except Exception as e:
-                    with cols[idx]:
-                        st.warning(f"{name} ({sym}) 讀取暫時異常：{e}")
+            last_p = quote.get('lastPrice', 0)
+            last_sz = quote.get('lastSize', 0)
+            chg = quote.get('change', 0)
+            chg_pct = quote.get('changePercent', 0)
+            
+            curr_k = df_c['K'].iloc[-1]
+            curr_d = df_c['D'].iloc[-1]
+            prev_k = df_c['K'].iloc[-2] if len(df_c) > 1 else curr_k
+            
+            is_big_vol = last_sz >= vol_threshold
+            is_price_up = chg > 0
+            is_kd_up = (curr_k > curr_d) and (curr_k > prev_k)
+            
+            with cols[idx]:
+                st.markdown(f"### {name} ({sym})")
+                st.metric("最新成交價", f"{last_p}", f"{chg} ({chg_pct}%)")
+                st.metric("最新單筆單量", f"{last_sz} 張", delta="🔥 大單!" if is_big_vol else None)
+                st.write(f"**{k_timeframe}分K 指標**：K = `{curr_k}` / D = `{curr_d}`")
+                
+                if is_big_vol and is_price_up and is_kd_up:
+                    alert_msg = f"🔥 [{now_str}] 【{name} ({sym})】符合買進當沖！價 {last_p}、爆單 {last_sz} 張、KD 向上 ({curr_k}>{curr_d})"
+                    st.error("🚨 符合買入當沖條件！")
+                    if not st.session_state.alerts or st.session_state.alerts[0] != alert_msg:
+                        st.session_state.alerts.insert(0, alert_msg)
+                        play_sound_this_round = True
+                else:
+                    st.success("監控中（等待大單與KD同時成立）")
+        except Exception as e:
+            with cols[idx]:
+                st.warning(f"{name} ({sym}) 讀取暫時異常：{e}")
 
-        if play_sound_this_round and enable_sound:
-            play_alert_sound()
+if play_sound_this_round and enable_sound:
+    play_alert_sound()
 
-        st.divider()
-        st.subheader("🚨 今日盤中買進當沖提醒紀錄")
-        if st.session_state.alerts:
-            for a in st.session_state.alerts[:15]:
-                st.write(a)
-        else:
-            st.caption("尚無觸發紀錄")
+st.divider()
+st.subheader("🚨 今日盤中買進當沖提醒紀錄")
+if st.session_state.alerts:
+    for a in st.session_state.alerts[:15]:
+        st.write(a)
+else:
+    st.caption("尚無觸發紀錄")
 
-    time.sleep(refresh_sec)
+time.sleep(refresh_sec)
+st.rerun()
