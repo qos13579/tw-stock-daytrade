@@ -85,7 +85,7 @@ HEADERS = {
 }
 def fetch_yahoo_tw_hot_stocks(min_pct, max_pct, min_vol):
     candidates = []
-    yh_prefix = "https://tw.stock." + "https://yahoo.com"
+    yh_prefix = "https://tw.stock." + "https://yahoo.com" + "_td-stock/api/resource/"
     urls = [
         yh_prefix + "StockServices.rank;exchange=TAI;listType=up;period=1d",
         yh_prefix + "StockServices.rank;exchange=TWO;listType=up;period=1d"
