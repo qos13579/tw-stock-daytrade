@@ -16,7 +16,11 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 TW_TZ = pytz.timezone('Asia/Taipei')
 
 st.set_page_config(page_title="台股當沖全市場監控與損益結算看板", layout="wide")
-st.title("🚀 台股全市場海選 + 死盯買賣點與自動損益結算")
+st.title("🚀 台股全市場海選 + 外資籌碼選股 + 死盯買賣損益看板")
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+}
 
 @st.cache_data
 def generate_wav_sound(mode="buy"):
@@ -39,11 +43,106 @@ def play_alert_sound(mode="buy"):
     b64_wav = generate_wav_sound(mode)
     st.markdown(f'<audio autoplay="true"><source src="data:audio/wav;base64,{b64_wav}" type="audio/wav"></audio>', unsafe_allow_html=True)
 
+@st.cache_data(ttl=3600)
+def scan_premarket_chips(min_f_lots=500, vol_mult=1.3):
+    twse_base = "https://www." + "twse.com.tw/rwd/zh/fund/T86"
+    tpex_base = "https://www." + "tpex.org.tw/web/stock/3insti/daily_trade/3itrade_hedge_result.php"
+    
+    valid_days = []
+    curr = datetime.datetime.now(TW_TZ).date()
+    for _ in range(10):
+        if curr.weekday() < 5:
+            d_str = curr.strftime("%Y%m%d")
+            try:
+                res = requests.get(f"{twse_base}?date={d_str}&selectType=ALLBUT0999&response=json", headers=HEADERS, verify=False, timeout=6).json()
+                if res.get("stat") == "OK" and len(res.get("data", [])) > 100:
+                    df = pd.DataFrame(res["data"], columns=res["fields"])
+                    df = df[["證券代號", "證券名稱", "外陸資買賣超股數(不含外資自營商)"]].copy()
+                    df.columns = ["代號", "名稱", f"外資_{d_str}"]
+                    df["代號"] = df["代號"].str.strip()
+                    df = df[df["代號"].str.len() == 4]
+                    df[f"外資_{d_str}"] = df[f"外資_{d_str}"].str.replace(",", "").astype(float) // 1000
+                    valid_days.append((d_str, df))
+            except Exception:
+                pass
+        if len(valid_days) == 2:
+            break
+        curr -= datetime.timedelta(days=1)
+
+    chip_list = []
+    if len(valid_days) == 2:
+        d0, df0 = valid_days[0]
+        d1, df1 = valid_days[1]
+        m_twse = pd.merge(df0, df1[["代號", f"外資_{d1}"]], on="代號", how="inner")
+        m_twse = m_twse[(m_twse[f"外資_{d0}"] >= min_f_lots) & (m_twse[f"外資_{d1}"] > 0)]
+        for _, r in m_twse.iterrows():
+            chip_list.append({"代號": r["代號"], "名稱": r["名稱"], "市場": "上市", "最新外資(張)": int(r[f"外資_{d0}"]), "前日外資(張)": int(r[f"外資_{d1}"])})
+
+    otc_days = []
+    curr_otc = datetime.datetime.now(TW_TZ).date()
+    for _ in range(10):
+        if curr_otc.weekday() < 5:
+            roc_d = f"{curr_otc.year - 1911}/{curr_otc.strftime('%m/%d')}"
+            try:
+                res_o = requests.get(f"{tpex_base}?l=zh-tw&o=json&se=EW&t=D&d={roc_d}", headers=HEADERS, verify=False, timeout=6).json()
+                rows_o = res_o.get("aaData", [])
+                if len(rows_o) > 100:
+                    parsed = []
+                    for row in rows_o:
+                        code = str(row[0]).strip()
+                        if len(code) == 4 and code.isdigit():
+                            f_net = float(str(row[10]).replace(",", "")) // 1000
+                            parsed.append({"代號": code, "名稱": str(row[1]).strip(), "f_net": f_net})
+                    otc_days.append((roc_d, pd.DataFrame(parsed)))
+            except Exception:
+                pass
+        if len(otc_days) == 2:
+            break
+        curr_otc -= datetime.timedelta(days=1)
+
+    if len(otc_days) == 2:
+        _, odf0 = otc_days[0]
+        _, odf1 = otc_days[1]
+        m_otc = pd.merge(odf0, odf1[["代號", "f_net"]], on="代號", suffixes=("_0", "_1"))
+        m_otc = m_otc[(m_otc["f_net_0"] >= min_f_lots) & (m_otc["f_net_1"] > 0)]
+        for _, r in m_otc.iterrows():
+            chip_list.append({"代號": r["代號"], "名稱": r["名稱"], "市場": "上櫃", "最新外資(張)": int(r["f_net_0"]), "前日外資(張)": int(r["f_net_1"])})
+
+    if not chip_list:
+        return pd.DataFrame()
+
+    df_chips = pd.DataFrame(chip_list).drop_duplicates(subset=["代號"])
+
+    vol_ratios = []
+    yh_chart_base = "https://query1.finance." + "https://yahoo.com"
+    for code in df_chips["代號"]:
+        try:
+            suffix = ".TW" if df_chips.loc[df_chips["代號"] == code, "市場"].values[0] == "上市" else ".TWO"
+            c_res = requests.get(f"{yh_chart_base}{code}{suffix}?range=10d&interval=1d", headers=HEADERS, timeout=4).json()
+            vols = c_res["chart"]["result"][0]["indicators"]["quote"][0]["volume"]
+            vols = [v for v in vols if v is not None and v > 0]
+            if len(vols) >= 3:
+                avg_prev = sum(vols[:-1][-5:]) / len(vols[:-1][-5:])
+                ratio = round(vols[-1] / avg_prev, 2) if avg_prev > 0 else 1.0
+            else:
+                ratio = 1.0
+        except Exception:
+            ratio = 1.0
+        vol_ratios.append(ratio)
+
+    df_chips["量增倍數"] = vol_ratios
+    df_chips = df_chips[df_chips["量增倍數"] >= vol_mult].sort_values(by=["最新外資(張)", "量增倍數"], ascending=[False, False]).head(10)
+    return df_chips
 default_key = ""
 try:
     default_key = st.secrets.get("FUGLE_API_KEY", "")
 except Exception:
     pass
+
+if "premarket_codes" not in st.session_state:
+    st.session_state.premarket_codes = ""
+if "df_chips_result" not in st.session_state:
+    st.session_state.df_chips_result = pd.DataFrame()
 
 with st.sidebar:
     st.header("篩選與監控參數")
@@ -61,9 +160,28 @@ with st.sidebar:
     with col_b2:
         if st.button("🔉 賣出音"):
             play_alert_sound("sell")
-        
+            
     st.divider()
-    custom_watchlist = st.text_input("📌 盤前自選預備名單 (代號用逗號隔開，選填)", placeholder="例如: 2317, 3260, 8234")
+    st.subheader("🏦 盤前外資籌碼 + 量增選股")
+    chip_min_foreign = st.number_input("外資連買：最新單日買超門檻 (張)", value=500, step=100)
+    chip_vol_mult = st.number_input("成交量放大倍數 (對比5日均量)", value=1.3, step=0.1)
+    if st.button("🔍 一鍵篩選上市櫃外資連買股"):
+        with st.spinner("正在掃描上市櫃外資近兩日買超與量增倍數..."):
+            df_c_res = scan_premarket_chips(chip_min_foreign, chip_vol_mult)
+            st.session_state.df_chips_result = df_c_res
+            if not df_c_res.empty:
+                st.session_state.premarket_codes = ", ".join(df_c_res["代號"].tolist()[:5])
+                st.success(f"已篩出 {len(df_c_res)} 檔，並自動帶入前 5 檔至下方預備名單！")
+            else:
+                st.warning("目前無符合外資連買與量增倍數之標的，可調低門檻再試。")
+
+    custom_watchlist = st.text_input(
+        "📌 盤前自選預備名單 (代號用逗號隔開)",
+        value=st.session_state.premarket_codes
+    )
+    st.session_state.premarket_codes = custom_watchlist
+
+    st.divider()
     min_change_pct = st.number_input("全市場海選：最低漲幅 (%)", value=1.5, step=0.5)
     max_change_pct = st.number_input("全市場海選：最高漲幅 (% 排除漲停)", value=9.5, step=0.5)
     min_total_vol = st.number_input("全市場海選：最低總成交量 (張)", value=2000, step=500)
@@ -81,9 +199,6 @@ with st.sidebar:
         st.session_state.trade_history = []
         st.rerun()
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-}
 def fetch_yahoo_tw_hot_stocks(min_pct, max_pct, min_vol):
     candidates = []
     yh_prefix = "https://tw.stock." + "https://yahoo.com" + "_td-stock/api/resource/"
@@ -199,7 +314,6 @@ if not api_key:
 
 client = RestClient(api_key=api_key)
 
-# 初始化狀態：active_positions 記錄「已觸發買進、正在死盯賣出點」的股票
 if "active_positions" not in st.session_state:
     st.session_state.active_positions = {}
 if "trade_history" not in st.session_state:
@@ -220,7 +334,6 @@ now_tw = datetime.datetime.now(TW_TZ)
 now_str = now_tw.strftime("%H:%M:%S")
 date_str = now_tw.strftime("%Y-%m-%d")
 
-# 每 30 秒掃描全市場強勢股
 if now_ts - st.session_state.last_scan_time > 30 or st.session_state.df_top.empty:
     st.session_state.df_top, st.session_state.data_source, st.session_state.raw_count = scan_full_market(
         min_change_pct, max_change_pct, min_total_vol, limit=top_n
@@ -232,26 +345,27 @@ sound_to_play = None
 
 st.caption(f"🟢 系統連線正常 | 台灣時間：{now_str} | 海選來源：{st.session_state.data_source} (已掃描 {st.session_state.raw_count} 檔)")
 
-# 整合「盤前自選名單」+「全市場海選強勢股」+「已觸發買進正在死盯的股票」
+if not st.session_state.df_chips_result.empty:
+    with st.expander("🏦 查看本次篩選出的「上市櫃外資連買 + 量增」籌碼名單", expanded=True):
+        st.dataframe(st.session_state.df_chips_result, use_container_width=True, hide_index=True)
+
 watch_dict = {}
 if custom_watchlist.strip():
     for raw_c in custom_watchlist.split(","):
         c_clean = raw_c.strip()
         if len(c_clean) == 4 and c_clean.isdigit():
-            watch_dict[c_clean] = "自選預備股"
+            watch_dict[c_clean] = "外資/自選股"
 
 if not df_top.empty:
     for _, row in df_top.iterrows():
         if row["代號"] not in watch_dict:
             watch_dict[row["代號"]] = row["名稱"]
 
-# 確保「已買進持倉中」的股票就算掉出排行榜，依然強制留在監控名單裡死盯
 for pos_sym, pos_info in st.session_state.active_positions.items():
     if pos_sym not in watch_dict:
         watch_dict[pos_sym] = pos_info["名稱"]
 
-# --- 區塊 1：目前正在「死盯賣出點」的模擬持倉看板 ---
-st.subheader("🔒 觸發買進後「死盯追蹤中」持倉（直到出現賣出訊號才解除）")
+st.subheader("🔒 觸發買進後「死盯追蹤中」持倉（直到出現賣出或停損訊號才解除）")
 if not st.session_state.active_positions:
     st.info("目前無持有追蹤中的標的（一旦某檔股票觸發買進訊號，就會自動鎖定在此處死盯賣出點）")
 else:
@@ -267,15 +381,13 @@ else:
 
 st.divider()
 
-# --- 區塊 2：全市場海選名單 ---
 st.subheader("📊 全市場自動海選：今日強勢活躍標的")
 if df_top.empty:
     st.info("目前尚無符合條件標的，請稍候或調低左側篩選門檻。")
 else:
     st.dataframe(df_top, use_container_width=True, hide_index=True)
 
-# --- 區塊 3：即時單量、均價線與買賣觸發引擎 ---
-st.subheader("🎯 即時監控引擎（含自選名單、海選強勢股與死盯持倉）")
+st.subheader("🎯 即時監控引擎（含外資籌碼股、海選強勢股與死盯持倉）")
 if watch_dict:
     cols = st.columns(min(len(watch_dict), 4))
     for idx, (sym, name) in enumerate(watch_dict.items()):
@@ -304,17 +416,14 @@ if watch_dict:
             curr_d = df_c['D'].iloc[-1]
             prev_k = df_c['K'].iloc[-2] if len(df_c) > 1 else curr_k
             
-            # 更新死盯持倉的最新報價
             if sym in st.session_state.active_positions:
                 st.session_state.active_positions[sym]["最新價"] = last_p
             
-            # 買進條件：尚未持有該檔 + 爆量 + 股價上漲 + KD向上
             is_big_vol = effective_vol >= vol_threshold
             is_price_up = chg > 0
             is_kd_up = (curr_k > curr_d) and (curr_k >= prev_k)
             buy_signal = (sym not in st.session_state.active_positions) and is_big_vol and is_price_up and is_kd_up
             
-            # 賣出條件：已持有該檔 + (KD轉弱 / 跌破均價線 / 跌破買進價強制停損)
             is_kd_down = (curr_k < curr_d) and (curr_k < prev_k)
             is_below_avg = (last_p > 0) and (avg_p > 0) and (last_p < avg_p)
             buy_price_held = st.session_state.active_positions[sym]["買進價"] if sym in st.session_state.active_positions else 0
@@ -357,7 +466,7 @@ if watch_dict:
                         reason_s = "KD轉弱向下"
                     else:
                         reason_s = "跌破當日均價線"
-                        
+                    
                     st.session_state.trade_history.insert(0, {
                         "代號": sym,
                         "名稱": real_name,
@@ -374,7 +483,7 @@ if watch_dict:
                         sound_to_play = "sell"
                     st.warning(f"📉 觸發賣出結算！賣價 {last_p}，價差 {spread:+} ({ret_pct:+}%)")
                 elif sym in st.session_state.active_positions:
-                    st.error("🔒 持倉死盯中（等待KD轉弱或跌破均價）")
+                    st.error("🔒 持倉死盯中（等待KD轉弱、跌破均價或停損）")
                 else:
                     st.info("⏳ 盤中監控中...")
         except Exception as e:
@@ -386,7 +495,6 @@ if sound_to_play and enable_sound:
 
 st.divider()
 
-# --- 區塊 4：完整買賣配對損益結算表 + CSV 下載 ---
 col_log1, col_log2 = st.columns([3, 1])
 with col_log1:
     st.subheader("📋 今日完整買賣配對與賺賠價差結算表")
