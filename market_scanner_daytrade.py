@@ -85,7 +85,7 @@ HEADERS = {
 }
 def fetch_yahoo_tw_hot_stocks(min_pct, max_pct, min_vol):
     candidates = []
-    yh_prefix = "https://yahoo.com"
+    yh_prefix = "https://tw.stock." + "https://yahoo.com"
     urls = [
         yh_prefix + "StockServices.rank;exchange=TAI;listType=up;period=1d",
         yh_prefix + "StockServices.rank;exchange=TWO;listType=up;period=1d"
@@ -114,8 +114,8 @@ def fetch_yahoo_tw_hot_stocks(min_pct, max_pct, min_vol):
 def scan_full_market(min_pct, max_pct, min_vol, limit=3):
     candidates = []
     source_name = "證交所/櫃買即時快照"
-    twse_url = "https://twse.com.tw"
-    tpex_url = "https://tpex.org.tw"
+    twse_url = "https://openapi." + "twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
+    tpex_url = "https://www." + "tpex.org.tw/openapi/v1/tpex_mainboard_quotes"
     raw_count = 0
     
     try:
