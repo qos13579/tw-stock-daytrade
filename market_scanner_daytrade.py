@@ -228,11 +228,47 @@ def fetch_yahoo_tw_hot_stocks(min_pct, max_pct, min_vol):
     return candidates
 
 def scan_full_market(min_pct, max_pct, min_vol, limit=3):
-    candidates = []
-    source_name = "證交所/櫃買即時快照"
+    # 優先使用盤中即時更新的 Yahoo 股市上市櫃即時強勢排行
+    candidates = fetch_yahoo_tw_hot_stocks(min_pct, max_pct, min_vol)
+    if candidates:
+        df = pd.DataFrame(candidates).drop_duplicates(subset=["代號"])
+        df = df.sort_values(by=["總量(張)", "漲幅(%)"], ascending=[False, False]).head(limit)
+        return df, "Yahoo股市盤中即時排行", len(candidates)
+
+    # 若盤前 (09:00前) 排行尚未產生，才退回抓官方昨日收盤快照當參考
+    source_name = "證交所/櫃買昨日收盤參考"
     twse_url = "https://openapi." + "twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
     tpex_url = "https://www." + "tpex.org.tw/openapi/v1/tpex_mainboard_quotes"
     raw_count = 0
+    try:
+        res = requests.get(twse_url, headers=HEADERS, verify=False, timeout=5).json()
+        raw_count += len(res)
+        for item in res:
+            code = item.get("Code", "")
+            if len(code) != 4 or not code.isdigit():
+                continue
+            try:
+                close_p = float(item.get("ClosingPrice", 0))
+                change_p = float(item.get("Change", 0))
+                vol_lots = int(item.get("TradeVolume", 0)) // 1000
+                prev_p = close_p - change_p
+                pct = (change_p / prev_p * 100) if prev_p > 0 else 0
+                if min_pct <= pct <= max_pct and vol_lots >= min_vol and close_p > 0:
+                    candidates.append({
+                        "代號": code, "名稱": item.get("Name", ""),
+                        "現價": close_p, "漲幅(%)": round(pct, 2), "總量(張)": vol_lots
+                    })
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    if not candidates:
+        return pd.DataFrame(), source_name, raw_count
+
+    df = pd.DataFrame(candidates).drop_duplicates(subset=["代號"])
+    df = df.sort_values(by=["總量(張)", "漲幅(%)"], ascending=[False, False]).head(limit)
+    return df, source_name, raw_count
     
     try:
         res = requests.get(twse_url, headers=HEADERS, verify=False, timeout=5).json()
