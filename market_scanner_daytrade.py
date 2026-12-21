@@ -15,8 +15,8 @@ from fugle_marketdata import RestClient
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 TW_TZ = pytz.timezone('Asia/Taipei')
 
-st.set_page_config(page_title="台股全市場當沖掃描與KD監控", layout="wide")
-st.title("🚀 台股全市場自動海選 + 當沖買賣點與 KD 監控看板")
+st.set_page_config(page_title="台股當沖全市場監控與損益結算看板", layout="wide")
+st.title("🚀 台股全市場海選 + 死盯買賣點與自動損益結算")
 
 @st.cache_data
 def generate_wav_sound(mode="buy"):
@@ -63,25 +63,26 @@ with st.sidebar:
             play_alert_sound("sell")
         
     st.divider()
+    custom_watchlist = st.text_input("📌 盤前自選預備名單 (代號用逗號隔開，選填)", placeholder="例如: 2317, 3260, 8234")
     min_change_pct = st.number_input("全市場海選：最低漲幅 (%)", value=1.5, step=0.5)
     max_change_pct = st.number_input("全市場海選：最高漲幅 (% 排除漲停)", value=9.5, step=0.5)
     min_total_vol = st.number_input("全市場海選：最低總成交量 (張)", value=2000, step=500)
-    top_n = st.slider("自動鎖定前幾名強勢股", min_value=1, max_value=5, value=3)
+    top_n = st.slider("自動鎖定前幾名強勢股", min_value=1, max_value=4, value=3)
     st.divider()
     vol_threshold = st.number_input("買進觸發：單筆或區間爆量門檻 (張)", min_value=1, value=10)
-    sell_mode = st.selectbox("賣出觸發條件", options=["KD向下 或 跌破均價線", "KD向下 且 跌破均價線"], index=0)
+    sell_mode = st.selectbox("賣出觸發條件", options=["KD向下 或 跌破均價線", "僅看 KD 轉弱向下", "KD向下 且 跌破均價線"], index=0)
     k_timeframe = st.selectbox("KD 計算週期 (分K)", options=["1", "5", "15"], index=1)
-    refresh_sec = st.slider("畫面更新頻率 (秒)", min_value=4, max_value=15, value=5)
+    refresh_sec = st.slider("畫面更新頻率 (秒)", min_value=5, max_value=15, value=6)
     
     st.divider()
-    if st.button("🗑️ 清空今日訊號紀錄"):
-        st.session_state.signal_logs = []
+    if st.button("🗑️ 清空持倉與結算紀錄"):
+        st.session_state.active_positions = {}
+        st.session_state.trade_history = []
         st.rerun()
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 }
-
 def fetch_yahoo_tw_hot_stocks(min_pct, max_pct, min_vol):
     candidates = []
     yh_prefix = "https://yahoo.com"
@@ -109,11 +110,12 @@ def fetch_yahoo_tw_hot_stocks(min_pct, max_pct, min_vol):
         except Exception:
             continue
     return candidates
+
 def scan_full_market(min_pct, max_pct, min_vol, limit=3):
     candidates = []
     source_name = "證交所/櫃買即時快照"
-    twse_url = "https://" + "https://twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
-    tpex_url = "https://" + "www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes"
+    twse_url = "https://twse.com.tw"
+    tpex_url = "https://tpex.org.tw"
     raw_count = 0
     
     try:
@@ -190,164 +192,5 @@ def calc_kd(df, n=9):
     df['K'] = k_list
     df['D'] = d_list
     return df
-if not api_key:
-    st.warning("👈 請在左側輸入 Fugle API Key，或在 Streamlit Cloud Secrets 設定 FUGLE_API_KEY。")
-    st.stop()
 
-client = RestClient(api_key=api_key)
 
-if "signal_logs" not in st.session_state:
-    st.session_state.signal_logs = []
-if "last_scan_time" not in st.session_state:
-    st.session_state.last_scan_time = 0
-if "df_top" not in st.session_state:
-    st.session_state.df_top = pd.DataFrame()
-if "data_source" not in st.session_state:
-    st.session_state.data_source = ""
-if "raw_count" not in st.session_state:
-    st.session_state.raw_count = 0
-if "prev_vols" not in st.session_state:
-    st.session_state.prev_vols = {}
-
-now_ts = time.time()
-now_tw = datetime.datetime.now(TW_TZ)
-now_str = now_tw.strftime("%H:%M:%S")
-date_str = now_tw.strftime("%Y-%m-%d")
-
-if now_ts - st.session_state.last_scan_time > 30 or st.session_state.df_top.empty:
-    st.session_state.df_top, st.session_state.data_source, st.session_state.raw_count = scan_full_market(
-        min_change_pct, max_change_pct, min_total_vol, limit=top_n
-    )
-    st.session_state.last_scan_time = now_ts
-
-df_top = st.session_state.df_top
-data_source = st.session_state.data_source
-raw_count = st.session_state.raw_count
-sound_to_play = None
-
-st.caption(f"🟢 系統連線正常 | 台灣時間：{now_str} | 海選來源：{data_source} (已掃描 {raw_count} 檔原始資料)")
-
-st.subheader("📊 全市場自動海選：今日強勢活躍標的")
-if df_top.empty:
-    st.info("目前尚無符合條件標的（非盤中時段或條件較嚴格），請稍候或調低左側篩選門檻。")
-else:
-    st.dataframe(df_top, use_container_width=True, hide_index=True)
-    
-    st.subheader("🎯 鎖定標的即時單量、均價線與 KD 監控")
-    cols = st.columns(len(df_top))
-    
-    for idx, row in df_top.reset_index(drop=True).iterrows():
-        sym = row["代號"]
-        name = row["名稱"]
-        try:
-            quote = client.stock.intraday.quote(symbol=sym)
-            candles = client.stock.intraday.candles(symbol=sym, timeframe=k_timeframe)
-            
-            df_c = pd.DataFrame(candles['data'])
-            df_c = calc_kd(df_c)
-            
-            last_p = quote.get('lastPrice', 0)
-            last_sz = quote.get('lastSize', 0)
-            total_vol = quote.get('total', {}).get('tradeVolume', 0)
-            avg_p = quote.get('avgPrice', last_p)
-            chg = quote.get('change', 0)
-            chg_pct = quote.get('changePercent', 0)
-            
-            prev_v = st.session_state.prev_vols.get(sym, total_vol)
-            delta_vol = max(0, total_vol - prev_v) if prev_v > 0 else 0
-            st.session_state.prev_vols[sym] = total_vol
-            effective_vol = max(last_sz, delta_vol)
-            
-            curr_k = df_c['K'].iloc[-1]
-            curr_d = df_c['D'].iloc[-1]
-            prev_k = df_c['K'].iloc[-2] if len(df_c) > 1 else curr_k
-            
-            is_big_vol = effective_vol >= vol_threshold
-            is_price_up = chg > 0
-            is_kd_up = (curr_k > curr_d) and (curr_k >= prev_k)
-            buy_signal = is_big_vol and is_price_up and is_kd_up
-            
-            is_kd_down = (curr_k < curr_d) and (curr_k < prev_k)
-            is_below_avg = (last_p > 0) and (avg_p > 0) and (last_p < avg_p)
-            if sell_mode == "KD向下 或 跌破均價線":
-                sell_signal = is_kd_down or is_below_avg
-            else:
-                sell_signal = is_kd_down and is_below_avg
-            
-            with cols[idx]:
-                st.markdown(f"### {name} ({sym})")
-                st.metric("最新成交價", f"{last_p}", f"{chg} ({chg_pct}%)")
-                st.metric("單筆 / 區間增量", f"{last_sz} / {delta_vol} 張", delta="🔥 爆量!" if is_big_vol else None)
-                st.write(f"**當日均價線**：`{avg_p}` ({'站上均價' if last_p >= avg_p else '跌破均價'})")
-                st.write(f"**{k_timeframe}分K 指標**：K = `{curr_k}` / D = `{curr_d}`")
-                
-                if buy_signal:
-                    st.error("🚨 符合買入當沖條件！")
-                    minute_key = f"BUY_{sym}_{now_str[:5]}"
-                    if not any(log["去重鍵"] == minute_key for log in st.session_state.signal_logs):
-                        st.session_state.signal_logs.insert(0, {
-                            "去重鍵": minute_key,
-                            "時間": now_str,
-                            "訊號": "🔥 買進",
-                            "代號": sym,
-                            "名稱": name,
-                            "觸發價": last_p,
-                            "爆量(張)": effective_vol,
-                            "均價線": avg_p,
-                            "K值": curr_k,
-                            "D值": curr_d,
-                            "觸發原因": f"爆量{effective_vol}張 + KD向上"
-                        })
-                        sound_to_play = "buy"
-                elif sell_signal:
-                    reason = "KD轉弱向下" if is_kd_down else "跌破當日均價線"
-                    st.warning(f"⚠️ 觸發賣出/停損提醒（{reason}）")
-                    minute_key = f"SELL_{sym}_{now_str[:5]}"
-                    if not any(log["去重鍵"] == minute_key for log in st.session_state.signal_logs):
-                        st.session_state.signal_logs.insert(0, {
-                            "去重鍵": minute_key,
-                            "時間": now_str,
-                            "訊號": "📉 賣出",
-                            "代號": sym,
-                            "名稱": name,
-                            "觸發價": last_p,
-                            "爆量(張)": effective_vol,
-                            "均價線": avg_p,
-                            "K值": curr_k,
-                            "D值": curr_d,
-                            "觸發原因": reason
-                        })
-                        if sound_to_play != "buy":
-                            sound_to_play = "sell"
-                else:
-                    st.info("⏳ 盤中監控中...")
-        except Exception as e:
-            with cols[idx]:
-                st.warning(f"{name} ({sym}) 讀取暫時異常：{e}")
-
-if sound_to_play and enable_sound:
-    play_alert_sound(sound_to_play)
-
-st.divider()
-col_log1, col_log2 = st.columns([3, 1])
-with col_log1:
-    st.subheader("📋 今日盤中買賣點歷史紀錄（供收盤後回查檢討）")
-with col_log2:
-    if st.session_state.signal_logs:
-        df_export = pd.DataFrame(st.session_state.signal_logs).drop(columns=["去重鍵"])
-        csv_data = df_export.to_csv(index=False).encode('utf-8-sig')
-        st.download_button(
-            label="📥 下載今日訊號紀錄 (CSV)",
-            data=csv_data,
-            file_name=f"daytrade_signals_{date_str}.csv",
-            mime="text/csv"
-        )
-
-if st.session_state.signal_logs:
-    df_display = pd.DataFrame(st.session_state.signal_logs).drop(columns=["去重鍵"])
-    st.dataframe(df_display, use_container_width=True, hide_index=True)
-else:
-    st.caption("目前尚無觸發紀錄（盤中符合條件時會自動寫入此表格，並可下載 CSV 回查）")
-
-time.sleep(refresh_sec)
-st.rerun()
