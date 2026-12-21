@@ -192,5 +192,221 @@ def calc_kd(df, n=9):
     df['K'] = k_list
     df['D'] = d_list
     return df
+if not api_key:
+    st.warning("👈 請在左側輸入 Fugle API Key，或在 Streamlit Cloud Secrets 設定 FUGLE_API_KEY。")
+    st.stop()
 
+client = RestClient(api_key=api_key)
 
+# 初始化狀態：active_positions 記錄「已觸發買進、正在死盯賣出點」的股票
+if "active_positions" not in st.session_state:
+    st.session_state.active_positions = {}
+if "trade_history" not in st.session_state:
+    st.session_state.trade_history = []
+if "last_scan_time" not in st.session_state:
+    st.session_state.last_scan_time = 0
+if "df_top" not in st.session_state:
+    st.session_state.df_top = pd.DataFrame()
+if "data_source" not in st.session_state:
+    st.session_state.data_source = ""
+if "raw_count" not in st.session_state:
+    st.session_state.raw_count = 0
+if "prev_vols" not in st.session_state:
+    st.session_state.prev_vols = {}
+
+now_ts = time.time()
+now_tw = datetime.datetime.now(TW_TZ)
+now_str = now_tw.strftime("%H:%M:%S")
+date_str = now_tw.strftime("%Y-%m-%d")
+
+# 每 30 秒掃描全市場強勢股
+if now_ts - st.session_state.last_scan_time > 30 or st.session_state.df_top.empty:
+    st.session_state.df_top, st.session_state.data_source, st.session_state.raw_count = scan_full_market(
+        min_change_pct, max_change_pct, min_total_vol, limit=top_n
+    )
+    st.session_state.last_scan_time = now_ts
+
+df_top = st.session_state.df_top
+sound_to_play = None
+
+st.caption(f"🟢 系統連線正常 | 台灣時間：{now_str} | 海選來源：{st.session_state.data_source} (已掃描 {st.session_state.raw_count} 檔)")
+
+# 整合「盤前自選名單」+「全市場海選強勢股」+「已觸發買進正在死盯的股票」
+watch_dict = {}
+if custom_watchlist.strip():
+    for raw_c in custom_watchlist.split(","):
+        c_clean = raw_c.strip()
+        if len(c_clean) == 4 and c_clean.isdigit():
+            watch_dict[c_clean] = "自選預備股"
+
+if not df_top.empty:
+    for _, row in df_top.iterrows():
+        if row["代號"] not in watch_dict:
+            watch_dict[row["代號"]] = row["名稱"]
+
+# 確保「已買進持倉中」的股票就算掉出排行榜，依然強制留在監控名單裡死盯
+for pos_sym, pos_info in st.session_state.active_positions.items():
+    if pos_sym not in watch_dict:
+        watch_dict[pos_sym] = pos_info["名稱"]
+
+# --- 區塊 1：目前正在「死盯賣出點」的模擬持倉看板 ---
+st.subheader("🔒 觸發買進後「死盯追蹤中」持倉（直到出現賣出訊號才解除）")
+if not st.session_state.active_positions:
+    st.info("目前無持有追蹤中的標的（一旦某檔股票觸發買進訊號，就會自動鎖定在此處死盯賣出點）")
+else:
+    pos_cols = st.columns(len(st.session_state.active_positions))
+    for i, (p_sym, p_data) in enumerate(list(st.session_state.active_positions.items())):
+        with pos_cols[i]:
+            curr_p = p_data.get("最新價", p_data["買進價"])
+            diff = round(curr_p - p_data["買進價"], 2)
+            diff_pct = round((diff / p_data["買進價"]) * 100, 2) if p_data["買進價"] > 0 else 0
+            st.error(f"🔥 死盯中：{p_data['名稱']} ({p_sym})")
+            st.metric("目前現價 vs 買進價", f"{curr_p} (買:{p_data['買進價']})", f"{diff:+} ({diff_pct:+}%)")
+            st.caption(f"買進時間：{p_data['買進時間']} | 買進原因：{p_data['買進原因']}")
+
+st.divider()
+
+# --- 區塊 2：全市場海選名單 ---
+st.subheader("📊 全市場自動海選：今日強勢活躍標的")
+if df_top.empty:
+    st.info("目前尚無符合條件標的，請稍候或調低左側篩選門檻。")
+else:
+    st.dataframe(df_top, use_container_width=True, hide_index=True)
+
+# --- 區塊 3：即時單量、均價線與買賣觸發引擎 ---
+st.subheader("🎯 即時監控引擎（含自選名單、海選強勢股與死盯持倉）")
+if watch_dict:
+    cols = st.columns(min(len(watch_dict), 4))
+    for idx, (sym, name) in enumerate(watch_dict.items()):
+        col_box = cols[idx % 4]
+        try:
+            quote = client.stock.intraday.quote(symbol=sym)
+            candles = client.stock.intraday.candles(symbol=sym, timeframe=k_timeframe)
+            
+            real_name = quote.get('name', name)
+            df_c = pd.DataFrame(candles['data'])
+            df_c = calc_kd(df_c)
+            
+            last_p = quote.get('lastPrice', 0)
+            last_sz = quote.get('lastSize', 0)
+            total_vol = quote.get('total', {}).get('tradeVolume', 0)
+            avg_p = quote.get('avgPrice', last_p)
+            chg = quote.get('change', 0)
+            chg_pct = quote.get('changePercent', 0)
+            
+            prev_v = st.session_state.prev_vols.get(sym, total_vol)
+            delta_vol = max(0, total_vol - prev_v) if prev_v > 0 else 0
+            st.session_state.prev_vols[sym] = total_vol
+            effective_vol = max(last_sz, delta_vol)
+            
+            curr_k = df_c['K'].iloc[-1]
+            curr_d = df_c['D'].iloc[-1]
+            prev_k = df_c['K'].iloc[-2] if len(df_c) > 1 else curr_k
+            
+            # 更新死盯持倉的最新報價
+            if sym in st.session_state.active_positions:
+                st.session_state.active_positions[sym]["最新價"] = last_p
+            
+            # 買進條件：尚未持有該檔 + 爆量 + 股價上漲 + KD向上
+            is_big_vol = effective_vol >= vol_threshold
+            is_price_up = chg > 0
+            is_kd_up = (curr_k > curr_d) and (curr_k >= prev_k)
+            buy_signal = (sym not in st.session_state.active_positions) and is_big_vol and is_price_up and is_kd_up
+            
+            # 賣出條件：已持有該檔 + KD轉弱 或 跌破均價線
+            is_kd_down = (curr_k < curr_d) and (curr_k < prev_k)
+            is_below_avg = (last_p > 0) and (avg_p > 0) and (last_p < avg_p)
+            if sell_mode == "KD向下 或 跌破均價線":
+                cond_sell = is_kd_down or is_below_avg
+            elif sell_mode == "僅看 KD 轉弱向下":
+                cond_sell = is_kd_down
+            else:
+                cond_sell = is_kd_down and is_below_avg
+            sell_signal = (sym in st.session_state.active_positions) and cond_sell
+            
+            with col_box:
+                st.markdown(f"### {real_name} ({sym})")
+                st.metric("最新成交價", f"{last_p}", f"{chg} ({chg_pct}%)")
+                st.metric("單筆 / 區間增量", f"{last_sz} / {delta_vol} 張", delta="🔥 爆量!" if is_big_vol else None)
+                st.write(f"**當日均價線**：`{avg_p}` ({'站上均價' if last_p >= avg_p else '跌破均價'})")
+                st.write(f"**{k_timeframe}分K 指標**：K = `{curr_k}` / D = `{curr_d}`")
+                
+                if buy_signal:
+                    reason_b = f"爆量{effective_vol}張 + KD向上({curr_k}>{curr_d})"
+                    st.session_state.active_positions[sym] = {
+                        "名稱": real_name,
+                        "買進時間": now_str,
+                        "買進價": last_p,
+                        "最新價": last_p,
+                        "買進原因": reason_b
+                    }
+                    sound_to_play = "buy"
+                    st.error(f"🚨 觸發買進！已鎖定死盯賣出點（買價 {last_p}）")
+                elif sell_signal:
+                    pos = st.session_state.active_positions.pop(sym)
+                    buy_p = pos["買進價"]
+                    spread = round(last_p - buy_p, 2)
+                    ret_pct = round((spread / buy_p) * 100, 2) if buy_p > 0 else 0
+                    reason_s = "KD轉弱向下" if is_kd_down else "跌破當日均價線"
+                    
+                    st.session_state.trade_history.insert(0, {
+                        "代號": sym,
+                        "名稱": real_name,
+                        "買進時間": pos["買進時間"],
+                        "買進價": buy_p,
+                        "賣出時間": now_str,
+                        "賣出價": last_p,
+                        "價差(元)": spread,
+                        "報酬率(%)": ret_pct,
+                        "買進原因": pos["買進原因"],
+                        "賣出原因": reason_s
+                    })
+                    if sound_to_play != "buy":
+                        sound_to_play = "sell"
+                    st.warning(f"📉 觸發賣出結算！賣價 {last_p}，價差 {spread:+} ({ret_pct:+}%)")
+                elif sym in st.session_state.active_positions:
+                    st.error("🔒 持倉死盯中（等待KD轉弱或跌破均價）")
+                else:
+                    st.info("⏳ 盤中監控中...")
+        except Exception as e:
+            with col_box:
+                st.warning(f"{name} ({sym}) 讀取暫時異常：{e}")
+
+if sound_to_play and enable_sound:
+    play_alert_sound(sound_to_play)
+
+st.divider()
+
+# --- 區塊 4：完整買賣配對損益結算表 + CSV 下載 ---
+col_log1, col_log2 = st.columns([3, 1])
+with col_log1:
+    st.subheader("📋 今日完整買賣配對與賺賠價差結算表")
+with col_log2:
+    if st.session_state.trade_history:
+        df_export = pd.DataFrame(st.session_state.trade_history)
+        csv_data = df_export.to_csv(index=False).encode('utf-8-sig')
+        st.download_button(
+            label="📥 下載損益結算表 (CSV)",
+            data=csv_data,
+            file_name=f"daytrade_pnl_{date_str}.csv",
+            mime="text/csv"
+        )
+
+if st.session_state.trade_history:
+    df_hist = pd.DataFrame(st.session_state.trade_history)
+    total_trades = len(df_hist)
+    win_trades = len(df_hist[df_hist["價差(元)"] > 0])
+    win_rate = round((win_trades / total_trades) * 100, 1) if total_trades > 0 else 0
+    avg_ret = round(df_hist["報酬率(%)"].mean(), 2)
+    
+    m1, m2, m3 = st.columns(3)
+    m1.metric("今日完成配對筆數", f"{total_trades} 筆")
+    m2.metric("策略勝率", f"{win_rate}%")
+    m3.metric("平均單筆報酬率", f"{avg_ret:+}%")
+    
+    st.dataframe(df_hist, use_container_width=True, hide_index=True)
+else:
+    st.caption("目前尚無已結算的買賣配對紀錄（當股票觸發買進並隨後觸發賣出後，會自動計算價差並顯示於此）")
+
+time.sleep(refresh_sec)
+st.rerun()
