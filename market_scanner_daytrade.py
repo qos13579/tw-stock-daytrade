@@ -71,6 +71,7 @@ with st.sidebar:
     st.divider()
     vol_threshold = st.number_input("買進觸發：單筆或區間爆量門檻 (張)", min_value=1, value=10)
     sell_mode = st.selectbox("賣出觸發條件", options=["KD向下 或 跌破均價線", "僅看 KD 轉弱向下", "KD向下 且 跌破均價線"], index=0)
+    stop_loss_pct = st.number_input("強制停損門檻：跌破買進價 (%)", min_value=0.5, max_value=10.0, value=1.5, step=0.5)
     k_timeframe = st.selectbox("KD 計算週期 (分K)", options=["1", "5", "15"], index=1)
     refresh_sec = st.slider("畫面更新頻率 (秒)", min_value=5, max_value=15, value=6)
     
@@ -313,16 +314,19 @@ if watch_dict:
             is_kd_up = (curr_k > curr_d) and (curr_k >= prev_k)
             buy_signal = (sym not in st.session_state.active_positions) and is_big_vol and is_price_up and is_kd_up
             
-            # 賣出條件：已持有該檔 + KD轉弱 或 跌破均價線
+            # 賣出條件：已持有該檔 + (KD轉弱 / 跌破均價線 / 跌破買進價強制停損)
             is_kd_down = (curr_k < curr_d) and (curr_k < prev_k)
             is_below_avg = (last_p > 0) and (avg_p > 0) and (last_p < avg_p)
+            buy_price_held = st.session_state.active_positions[sym]["買進價"] if sym in st.session_state.active_positions else 0
+            is_stop_loss = (buy_price_held > 0) and (last_p <= buy_price_held * (1 - stop_loss_pct / 100))
+
             if sell_mode == "KD向下 或 跌破均價線":
                 cond_sell = is_kd_down or is_below_avg
             elif sell_mode == "僅看 KD 轉弱向下":
                 cond_sell = is_kd_down
             else:
                 cond_sell = is_kd_down and is_below_avg
-            sell_signal = (sym in st.session_state.active_positions) and cond_sell
+            sell_signal = (sym in st.session_state.active_positions) and (cond_sell or is_stop_loss)
             
             with col_box:
                 st.markdown(f"### {real_name} ({sym})")
@@ -347,8 +351,13 @@ if watch_dict:
                     buy_p = pos["買進價"]
                     spread = round(last_p - buy_p, 2)
                     ret_pct = round((spread / buy_p) * 100, 2) if buy_p > 0 else 0
-                    reason_s = "KD轉弱向下" if is_kd_down else "跌破當日均價線"
-                    
+                    if is_stop_loss:
+                        reason_s = f"強制停損(跌破{stop_loss_pct}%)"
+                    elif is_kd_down:
+                        reason_s = "KD轉弱向下"
+                    else:
+                        reason_s = "跌破當日均價線"
+                        
                     st.session_state.trade_history.insert(0, {
                         "代號": sym,
                         "名稱": real_name,
